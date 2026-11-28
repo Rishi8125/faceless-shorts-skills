@@ -2,33 +2,90 @@ name: Render short
 
 on:
   workflow_dispatch:
+    inputs:
+      style:
+        description: Style folder (deep-dive, night-file, inside-out, stick-story, paper-atlas, tall-tale)
+        required: true
+        default: deep-dive
+      project:
+        description: Project folder inside the repo (e.g. projects/2026-11-28-topic). Leave blank to render the style example.
+        required: false
+        default: ""
 
 jobs:
   render:
     runs-on: ubuntu-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
     steps:
-      - name: Checkout repo
+      - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install dependencies
+      - name: Install system deps (ffmpeg + Chrome libs)
         run: |
           sudo apt-get update -y
-          sudo apt-get install -y ffmpeg chromium-browser
+          sudo apt-get install -y ffmpeg unzip
+          # Chrome shared libraries
+          sudo apt-get install -y libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 \
+            libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libasound2 \
+            libpango-1.0-0 libcairo2 libxshmfence1 libu2f-udev libvulkan1 fonts-liberation
 
-      - name: Run setup
-        run: SOFTWARE_GL=1 CHROME=/usr/bin/chromium-browser bash faceless-shorts/scripts/setup.sh
+      - name: Install Chrome for Testing
+        run: |
+          curl -sSL -o /tmp/chrome.zip "https://storage.googleapis.com/chrome-for-testing-public/131.0.6778.204/linux64/chrome-linux64.zip"
+          unzip -q /tmp/chrome.zip -d /opt
+          echo "CHROME=/opt/chrome-linux64/chrome" >> "$GITHUB_ENV"
+
+      - name: Skill setup
+        run: |
+          chmod +x faceless-shorts/scripts/*.sh faceless-shorts/scripts/py
+          SOFTWARE_GL=1 CHROME="$CHROME" bash faceless-shorts/scripts/setup.sh
+
+      - name: Resolve project dir
+        id: proj
+        run: |
+          if [ -n "${{ github.event.inputs.project }}" ]; then
+            echo "dir=$PWD/${{ github.event.inputs.project }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "dir=$PWD/faceless-shorts/styles/${{ github.event.inputs.style }}/example" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Voice + words
+        working-directory: ${{ steps.proj.outputs.dir }}
+        run: |
+          SKILL="$PWD/.."; while [ ! -f "$SKILL/scripts/voice.py" ]; do SKILL="$SKILL/.."; done
+          "$SKILL/scripts/py" "$SKILL/scripts/voice.py" .
+          "$SKILL/scripts/py" "$SKILL/scripts/words.py" .
+
+      - name: Check + cues + mix
+        working-directory: ${{ steps.proj.outputs.dir }}
+        run: |
+          SKILL="$PWD/.."; while [ ! -f "$SKILL/scripts/voice.py" ]; do SKILL="$SKILL/.."; done
+          node tools/capture.mjs check
+          node tools/capture.mjs cues
+          "$SKILL/scripts/py" tools/mix.py .
 
       - name: Render video
+        working-directory: ${{ steps.proj.outputs.dir }}
         run: |
-          SOFTWARE_GL=1 QS='&res=0.6&aa=0&shadow=1024' FPS=24 nohup bash -c '
-            cd faceless-shorts/styles/deep-dive/example
-            bash ../../scripts/new_video.sh deep-dive test-short
-          ' &
-          sleep 600
-          echo "Render dispatched; poll for completion"
+          mkdir -p renders
+          SOFTWARE_GL=1 QS='&res=0.6&aa=0&shadow=1024' FPS=24 CHROME="$CHROME" \
+            node tools/capture.mjs video "renders/${{ github.event.inputs.style }}.mp4"
 
-      - name: Upload artifact
+      - name: Contact sheet (for QA)
+        working-directory: ${{ steps.proj.outputs.dir }}
+        run: |
+          mkdir -p review
+          SOFTWARE_GL=1 QS='&res=0.6&aa=0&shadow=1024' CHROME="$CHROME" \
+            node tools/capture.mjs sheet review/all.jpg 1 8 || true
+
+      - name: Upload mp4 artifact
         uses: actions/upload-artifact@v4
         with:
-          name: short-mp4
-          path: faceless-shorts/styles/deep-dive/example/renders/*.mp4
+          name: short-${{ github.event.inputs.style }}
+          path: |
+            ${{ steps.proj.outputs.dir }}/renders/*.mp4
+            ${{ steps.proj.outputs.dir }}/review/all.jpg
+          if-no-files-found: error
